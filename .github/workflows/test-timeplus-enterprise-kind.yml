@@ -1,4 +1,9 @@
-name: Timeplus Enterprise Helm chart test
+# Parallel-run kind variant of test-timeplus-enterprise.yml (issue #19).
+# Runs the same chart deploy + neutron functional tests on a disposable kind
+# cluster on the GitHub-hosted runner — no AWS credentials, no shared cluster.
+# During burn-in both workflows run side by side; once kind results match the
+# EKS results (~10 runs / 1 week), a follow-up PR removes the EKS variant.
+name: Timeplus Enterprise Helm chart test (kind)
 on:
   push:
     branches:
@@ -7,11 +12,12 @@ on:
       - 'timeplus-enterprise-v[0-9]+.[0-9]+.[0-9]+'
     paths:
       - 'charts/timeplus-enterprise/**'
-      - '.github/workflows/test-timeplus-enterprise.yml'
-      - 'ci/aws_enterprise_values.yaml'
+      - '.github/workflows/test-timeplus-enterprise-kind.yml'
+      - 'ci/kind_values.yaml'
+  workflow_dispatch:
 jobs:
-  test-on-dev-cluster:
-    name: Run test on dev cluster
+  test-on-kind:
+    name: Run test on kind cluster
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -39,48 +45,20 @@ jobs:
           token: ${{ secrets.GH_ACCESS_TOKEN }}
           path: neutron-ft
 
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
+      # kubectl and helm are preinstalled on ubuntu-latest; kind-action creates
+      # the cluster and sets the kubeconfig context.
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
         with:
-          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: us-west-2
-
-      - name: Download kubectl and helm
-        run: |
-          echo "Download kubectl"
-          curl -Lo ./kubectl https://storage.googleapis.com/kubernetes-release/release/v1.22.12/bin/linux/amd64/kubectl
-          chmod +x kubectl
-          mv ./kubectl /usr/local/bin/kubectl
-          kubectl version --client --output=yaml
-
-          echo "Download Helm"
-          curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
-          chmod 700 get_helm.sh
-          ./get_helm.sh
-
-      - name: Update Kube Config
-        run: |
-          aws eks update-kubeconfig --region us-west-2 --name dev
+          cluster_name: chart-test
 
       - name: Create NS
-        id: create-ns
-        continue-on-error: true
         run: |
-          set -e
-          EXIT_CODE=0
-          kubectl get ns ${{ steps.vars.outputs.NAMESPACE }} || EXIT_CODE=$?
-          if [ $EXIT_CODE -eq 0 ]; then
-              echo "NS_EXIST=true" >> $GITHUB_OUTPUT
-              exit 1
-          else
-              echo "NS_EXIST=false" >> $GITHUB_OUTPUT
-              kubectl create ns ${{ steps.vars.outputs.NAMESPACE }}
-          fi
+          kubectl create ns ${{ steps.vars.outputs.NAMESPACE }}
 
-      - name: Deploy helm to eks
+      - name: Deploy helm to kind
         run: |
-          helm -n ${{ steps.vars.outputs.NAMESPACE }} install -f ./ci/aws_enterprise_values.yaml --wait --wait-for-jobs --timeout 10m timeplus ./charts/timeplus-enterprise
+          helm -n ${{ steps.vars.outputs.NAMESPACE }} install -f ./ci/kind_values.yaml --wait --wait-for-jobs --timeout 15m timeplus ./charts/timeplus-enterprise
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -92,7 +70,7 @@ jobs:
           sleep 10
           kubectl -n ${{ steps.vars.outputs.NAMESPACE }} port-forward service/timeplus-appserver 8000:8000 &>/dev/null &
 
-          while [ $(curl -iL localhost:8000/default/api/info -o /dev/null -w '%{http_code}' -s) != "200" ] 
+          while [ $(curl -iL localhost:8000/default/api/info -o /dev/null -w '%{http_code}' -s) != "200" ]
           do
             echo "checking neutron"
             sleep 1
@@ -126,7 +104,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: logs
+          name: logs-kind
           path: |
             pods.yaml
             appserver.log
@@ -136,18 +114,4 @@ jobs:
             connector.log
             events.log
 
-      - name: Cleanup
-        if: ${{ always() }}
-        run: |
-          helm -n ${{ steps.vars.outputs.NAMESPACE }} uninstall timeplus
-          sleep 30
-          kubectl -n ${{ steps.vars.outputs.NAMESPACE }} delete pvc --all
-
-      - name: Delete NS
-        if: ${{ always() }}
-        run: |
-          if [ ${{ steps.create-ns.outputs.NS_EXIST }} = true ]; then
-            echo "NS exists, do not delete"
-          else
-            kubectl delete ns ${{ steps.vars.outputs.NAMESPACE }}
-          fi
+      # No cleanup steps: the kind cluster and all its PVCs die with the runner.
