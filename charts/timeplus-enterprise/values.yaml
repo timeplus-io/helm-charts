@@ -248,7 +248,7 @@ timeplusd:
   sleep: false
 
   # @ignored
-  tag: v3.2.4-rc.1
+  tag: 3.2.4-rc.1
   # @ignored
   imageRegistry: *globalImageRegistry
   # @ignored
