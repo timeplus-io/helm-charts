@@ -1,0 +1,70 @@
+# A throwaway ClickHouse for the kind-based chart test
+# (test-timeplus-enterprise-kind.yml). neutron's "External Tables" functional
+# test creates an external table on it, and expects this user and this table.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: clickhouse-init
+data:
+  init.sql: |
+    CREATE TABLE demo.http_code_count_5s
+    (
+      window_start DateTime,
+      http_code UInt16,
+      count UInt64
+    )
+    ENGINE = MergeTree ORDER BY window_start;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: clickhouse
+spec:
+  selector:
+    matchLabels:
+      app: clickhouse
+  template:
+    metadata:
+      labels:
+        app: clickhouse
+    spec:
+      containers:
+        - name: clickhouse
+          image: clickhouse/clickhouse-server:24.8
+          env:
+            - name: CLICKHOUSE_DB
+              value: demo
+            - name: CLICKHOUSE_USER
+              value: demo
+            - name: CLICKHOUSE_PASSWORD
+              value: demo123
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: 8123
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+      volumes:
+        - name: init
+          configMap:
+            name: clickhouse-init
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse
+spec:
+  selector:
+    app: clickhouse
+  ports:
+    - port: 9000
