@@ -1,8 +1,12 @@
-# Parallel-run kind variant of test-timeplus-enterprise.yml (issue #19).
-# Runs the same chart deploy + neutron functional tests on a disposable kind
-# cluster on the GitHub-hosted runner — no AWS credentials, no shared cluster.
-# During burn-in both workflows run side by side; once kind results match the
-# EKS results (~10 runs / 1 week), a follow-up PR removes the EKS variant.
+# Chart test: installs the chart on a disposable kind cluster on the
+# GitHub-hosted runner and runs neutron's functional tests against it. It needs
+# no cloud credentials and no shared cluster.
+#
+# The tests come from neutron's release branch for the appserver version in
+# values.yaml (3.4.15 -> release/v3.4), not from that version's tag, so a fixed
+# test counts here without a new neutron release. The tests can therefore be
+# newer than the appserver under test. main has no version of its own and
+# follows the same rule with the version its values.yaml has.
 name: Timeplus Enterprise Helm chart test (kind)
 on:
   push:
@@ -14,7 +18,13 @@ on:
       - 'charts/timeplus-enterprise/**'
       - '.github/workflows/test-timeplus-enterprise-kind.yml'
       - 'ci/kind_values.yaml'
+      - 'ci/kind_clickhouse.yaml'
   workflow_dispatch:
+    inputs:
+      neutron_ref:
+        description: "neutron branch, tag or commit to take the functional tests from. Default: the release branch of the appserver version in values.yaml"
+        required: false
+        type: string
 jobs:
   test-on-kind:
     name: Run test on kind cluster
@@ -25,23 +35,36 @@ jobs:
 
       - id: vars
         name: Set variables
+        env:
+          NEUTRON_REF_INPUT: ${{ inputs.neutron_ref }}
         run: |
-          TEST_VERSION="v$(cat charts/timeplus-enterprise/values.yaml | yq .timeplusAppserver.tag)"
-          echo "TEST_VERSION=${TEST_VERSION}" >> $GITHUB_OUTPUT
+          APPSERVER_VERSION="$(yq .timeplusAppserver.tag charts/timeplus-enterprise/values.yaml)"
+          if [[ ! "${APPSERVER_VERSION}" =~ ^v?([0-9]+)\.([0-9]+)\. ]]; then
+            echo "::error::cannot tell the neutron release branch from timeplusAppserver.tag '${APPSERVER_VERSION}'"
+            exit 1
+          fi
+          NEUTRON_REF="${NEUTRON_REF_INPUT:-release/v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}}"
+          echo "APPSERVER_VERSION=${APPSERVER_VERSION}" >> $GITHUB_OUTPUT
+          echo "NEUTRON_REF=${NEUTRON_REF}" >> $GITHUB_OUTPUT
 
           NAMESPACE="timeplus-ci-helm-charts-${{ github.run_id }}"
           echo "NAMESPACE=${NAMESPACE}" >> $GITHUB_OUTPUT
 
       - name: Print vars
+        env:
+          NAMESPACE: ${{ steps.vars.outputs.NAMESPACE }}
+          APPSERVER_VERSION: ${{ steps.vars.outputs.APPSERVER_VERSION }}
+          NEUTRON_REF: ${{ steps.vars.outputs.NEUTRON_REF }}
         run: |
-          echo "NAMESPACE: ${{ steps.vars.outputs.NAMESPACE }}"
-          echo "TEST_VERSION: ${{ steps.vars.outputs.TEST_VERSION }}"
+          echo "NAMESPACE: ${NAMESPACE}"
+          echo "APPSERVER_VERSION: ${APPSERVER_VERSION}"
+          echo "NEUTRON_REF: ${NEUTRON_REF}"
 
       - name: Checkout Neutron FT
         uses: actions/checkout@v4
         with:
           repository: timeplus-io/neutron
-          ref: ${{ steps.vars.outputs.TEST_VERSION}}
+          ref: ${{ steps.vars.outputs.NEUTRON_REF }}
           token: ${{ secrets.GH_ACCESS_TOKEN }}
           path: neutron-ft
 
@@ -60,12 +83,20 @@ jobs:
         run: |
           helm -n ${{ steps.vars.outputs.NAMESPACE }} install -f ./ci/kind_values.yaml --wait --wait-for-jobs --timeout 15m timeplus ./charts/timeplus-enterprise
 
+      # The External Tables test needs a ClickHouse that timeplusd can reach.
+      - name: Deploy ClickHouse to kind
+        run: |
+          kubectl -n ${{ steps.vars.outputs.NAMESPACE }} apply -f ./ci/kind_clickhouse.yaml
+          kubectl -n ${{ steps.vars.outputs.NAMESPACE }} rollout status deployment/clickhouse --timeout 5m
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: 1.21
 
       - name: Run test
+        env:
+          FT_CLICKHOUSE_ADDRESS: clickhouse:9000
         run: |
           sleep 10
           kubectl -n ${{ steps.vars.outputs.NAMESPACE }} port-forward service/timeplus-appserver 8000:8000 &>/dev/null &
@@ -99,6 +130,7 @@ jobs:
           kubectl -n ${{ steps.vars.outputs.NAMESPACE }} logs timeplusd-2 > timeplusd-2.log
           kubectl -n ${{ steps.vars.outputs.NAMESPACE }} logs -l app.kubernetes.io/component=timeplus-connector --all-containers=true --tail=-1 > connector.log
           kubectl -n ${{ steps.vars.outputs.NAMESPACE }} get events > events.log
+          kubectl -n ${{ steps.vars.outputs.NAMESPACE }} logs deployment/clickhouse > clickhouse.log
 
       - name: Archive logs
         if: ${{ always() }}
@@ -113,5 +145,6 @@ jobs:
             timeplusd-2.log
             connector.log
             events.log
+            clickhouse.log
 
       # No cleanup steps: the kind cluster and all its PVCs die with the runner.
